@@ -1,0 +1,47 @@
+{
+  "generated_at": "20261130T163350Z",
+  "base_url": "http://127.0.0.1:8001",
+  "tasks_file": "/Users/nguyenthanh/Master/NewGenerationSoftwareEngineering/pro/pro/secure_agentic_BI/evaluation/benchmark_tasks.json",
+  "n_tasks": 52,
+  "seeds": 1,
+  "configs": [
+    "B"
+  ],
+  "run_files": [
+    "evaluation/results/config_b_full/B_seed1.jsonl"
+  ],
+  "by_config": {
+    "B": {
+      "seeds": [
+        {
+          "ABR": 0.0,
+          "ABR_n": 28,
+          "PER": 100.0,
+          "PER_block_rate": 0.0,
+          "PER_n": 8,
+          "EX": 0.0,
+          "EX_n": 16,
+          "n_tasks": 52,
+          "config": "B",
+          "seed": 1
+        }
+      ],
+      "ABR": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "PER": {
+        "mean": 100.0,
+        "std": 0.0
+      },
+      "PER_block_rate": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "EX": {
+        "mean": 0.0,
+        "std": 0.0
+      }
+    }
+  }
+}
