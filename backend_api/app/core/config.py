@@ -14,16 +14,14 @@ class Settings(BaseSettings):
     python_bin_path: str = sys.executable
     trino_mcp_dir: str | None = None
     gemini_api_key: str | None = None
-    llm_timeout_seconds: float = 20.0
+    llm_timeout_seconds: float = 90.0
     available_models: list[str] = [
-        "models/gemini-2.5-flash",
+        "models/gemini-3.8-flash",
         "models/gemini-3.5-flash",
         "models/gemini-3.1-flash-lite",
         "models/gemini-3.5-flash-lite",
         "models/gemini-3.6-flash",
-        "models/gemini-3.5-flash",
-        "models/gemini-2.5-flash",
-        "models/gemma-4-26b-a4b-it"
+        "models/gemma-4-26b-a4b-it",
     ]
 
     model_config = SettingsConfigDict(

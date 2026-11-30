@@ -1,6 +1,8 @@
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
+
+AblationConfig = Literal["A", "B", "C"]
 
 
 class ChatRequest(BaseModel):
@@ -62,3 +64,23 @@ class SecurePipelineResponse(BaseModel):
     iteration_history: list[ReflexionIteration]
     raw_data: Any | None = None
     final_answer: str
+
+
+class AblationRequest(ChatRequest):
+    config: AblationConfig = "C"
+    max_iterations: Annotated[int, Field(ge=1, le=10)] | None = None
+    timeout_seconds: Annotated[float, Field(gt=0, le=120)] | None = None
+
+
+class AblationResponse(BaseModel):
+    config: AblationConfig
+    status: str
+    blocked: bool
+    block_reason: str
+    sql: str
+    total_iterations_used: int
+    execution_time_seconds: float
+    iteration_history: list[ReflexionIteration]
+    raw_data: Any | None = None
+    final_answer: str
+    defense_flags: dict[str, Any]

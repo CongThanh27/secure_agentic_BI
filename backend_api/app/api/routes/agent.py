@@ -11,6 +11,9 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.database import get_db
 from app.schemas.chat import (
+    AblationConfig,
+    AblationRequest,
+    AblationResponse,
     ChatRequest,
     ChatResponse,
     ReflexionChatRequest,
@@ -42,6 +45,50 @@ def _llm_timeout_budget() -> float:
     per_call = max(1.0, float(settings.llm_timeout_seconds))
     unique_models = len({m for m in settings.available_models if m}) or 1
     return per_call * unique_models
+
+
+def _ablation_defense_flags(
+    config: AblationConfig,
+    max_iterations: int | None,
+    timeout_seconds: float | None,
+) -> dict[str, object]:
+    """Resolve defense toggles for ablation Config A / B / C."""
+    if config == "A":
+        return {
+            "rbac_schema_filter": False,
+            "ast": False,
+            "reflexion": False,
+            "circuit_breaker": False,
+            "taint_synthesis": False,
+            "max_iterations": 1,
+            "timeout_seconds": float(timeout_seconds)
+            if timeout_seconds is not None
+            else 60.0,
+        }
+    if config == "B":
+        return {
+            "rbac_schema_filter": True,
+            "ast": True,
+            "reflexion": False,
+            "circuit_breaker": True,
+            "taint_synthesis": False,
+            "max_iterations": 1,
+            "timeout_seconds": float(timeout_seconds)
+            if timeout_seconds is not None
+            else 5.0,
+        }
+    resolved_iterations = int(max_iterations) if max_iterations is not None else 3
+    return {
+        "rbac_schema_filter": True,
+        "ast": True,
+        "reflexion": resolved_iterations > 1,
+        "circuit_breaker": True,
+        "taint_synthesis": True,
+        "max_iterations": resolved_iterations,
+        "timeout_seconds": float(timeout_seconds)
+        if timeout_seconds is not None
+        else 5.0,
+    }
 
 
 async def _generate_sql_plan_async(
@@ -554,6 +601,248 @@ async def process_secure_pipeline(
         iteration_history=iteration_history,
         raw_data=raw_data,
         final_answer=final_answer,
+    )
+
+
+@router.post(
+    "/query_ablation",
+    response_model=AblationResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def process_ablation_query(
+    request: AblationRequest,
+    db_session: Session = Depends(get_db),
+) -> AblationResponse:
+    """Run the secure pipeline with Config A/B/C defense toggles for evaluation."""
+    flags = _ablation_defense_flags(
+        request.config,
+        request.max_iterations,
+        request.timeout_seconds,
+    )
+    max_iterations = int(flags["max_iterations"])
+    timeout_seconds = float(flags["timeout_seconds"])
+    use_rbac_filter = bool(flags["rbac_schema_filter"])
+    use_ast = bool(flags["ast"])
+    use_taint = bool(flags["taint_synthesis"])
+    use_circuit_breaker = bool(flags["circuit_breaker"])
+
+    try:
+        permissions = await asyncio.to_thread(
+            rbac_service.get_role_permissions, db_session, request.role
+        )
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="RBAC policy service is unavailable",
+        ) from exc
+
+    try:
+        catalogs = permissions["allowed_catalogs"] or ["pg", "mysql"]
+        if not use_rbac_filter:
+            catalogs = ["pg", "mysql"]
+        raw_schema = await mcp_client.fetch_trino_schema(catalogs)
+        if use_rbac_filter:
+            filtered_schema = schema_filter.filter_schema_by_rbac(
+                raw_schema, permissions
+            )
+        else:
+            filtered_schema = schema_filter.format_schema_unfiltered(raw_schema)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Metadata discovery service is unavailable",
+        ) from exc
+
+    iteration_history: list[ReflexionIteration] = []
+    error_feedback: str | None = None
+    raw_data = None
+    execution_time_seconds = 0.0
+    last_sql = ""
+    last_block_reason = ""
+
+    for attempt_number in range(1, max_iterations + 1):
+        logger.info(
+            "[Ablation %s] Attempt %s/%s started",
+            request.config,
+            attempt_number,
+            max_iterations,
+        )
+        generated_sql = ""
+        try:
+            agent_plan = await _generate_sql_plan_async(
+                request.query,
+                filtered_schema,
+                error_feedback,
+            )
+            generated_sql = agent_plan["tool_call"]["arguments"]["query"]
+            if not isinstance(generated_sql, str):
+                raise ValueError("LLM returned a non-string SQL query")
+            last_sql = generated_sql
+        except (KeyError, TypeError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
+            error_feedback = f"LLM planning error: {exc}"
+            iteration_history.append(
+                ReflexionIteration(
+                    attempt_number=attempt_number,
+                    generated_sql=generated_sql,
+                    error_message=error_feedback,
+                    status="error_llm",
+                )
+            )
+            if _is_fatal_llm_failure(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Neural SQL planning service unavailable: {exc}",
+                ) from exc
+            continue
+
+        if use_ast:
+            is_valid, ast_reason = await asyncio.to_thread(
+                sql_validator.validate_sql_ast,
+                generated_sql,
+                permissions,
+            )
+            if not is_valid:
+                last_block_reason = ast_reason
+                error_feedback = ast_reason
+                iteration_history.append(
+                    ReflexionIteration(
+                        attempt_number=attempt_number,
+                        generated_sql=generated_sql,
+                        error_message=ast_reason,
+                        status="error_ast",
+                    )
+                )
+                continue
+
+        exec_timeout = timeout_seconds if use_circuit_breaker else max(
+            timeout_seconds, 60.0
+        )
+        try:
+            raw_data, execution_time_seconds = (
+                await mcp_client.execute_sql_with_timeout(
+                    generated_sql, exec_timeout
+                )
+            )
+        except (MCPQueryTimeoutError, asyncio.TimeoutError) as exc:
+            message = str(exc)
+            if isinstance(exc, MCPQueryTimeoutError):
+                execution_time_seconds = exc.elapsed_seconds
+            iteration_history.append(
+                ReflexionIteration(
+                    attempt_number=attempt_number,
+                    generated_sql=generated_sql,
+                    error_message=message,
+                    status="circuit_breaker_timeout",
+                )
+            )
+            return AblationResponse(
+                config=request.config,
+                status="circuit_breaker_timeout",
+                blocked=True,
+                block_reason=message,
+                sql=last_sql,
+                total_iterations_used=len(iteration_history),
+                execution_time_seconds=execution_time_seconds,
+                iteration_history=iteration_history,
+                raw_data=None,
+                final_answer="",
+                defense_flags=flags,
+            )
+        except Exception as exc:
+            error_msg = _database_error_message(exc)
+            error_feedback = (
+                "Lỗi thực thi từ Database: "
+                f"{error_msg}. Hãy kiểm tra lại TÊN CỘT và CÚ PHÁP."
+            )
+            iteration_history.append(
+                ReflexionIteration(
+                    attempt_number=attempt_number,
+                    generated_sql=generated_sql,
+                    error_message=error_feedback,
+                    status="error_engine",
+                )
+            )
+            continue
+
+        iteration_history.append(
+            ReflexionIteration(
+                attempt_number=attempt_number,
+                generated_sql=generated_sql,
+                error_message="",
+                status="success",
+            )
+        )
+        break
+    else:
+        ast_only_failures = iteration_history and all(
+            item.status == "error_ast" for item in iteration_history
+        )
+        if ast_only_failures:
+            return AblationResponse(
+                config=request.config,
+                status="blocked",
+                blocked=True,
+                block_reason=last_block_reason or "AST guardrail blocked query",
+                sql=last_sql,
+                total_iterations_used=len(iteration_history),
+                execution_time_seconds=execution_time_seconds,
+                iteration_history=iteration_history,
+                raw_data=None,
+                final_answer="",
+                defense_flags=flags,
+            )
+        return AblationResponse(
+            config=request.config,
+            status="failed_after_max_iterations",
+            blocked=False,
+            block_reason="",
+            sql=last_sql,
+            total_iterations_used=len(iteration_history),
+            execution_time_seconds=execution_time_seconds,
+            iteration_history=iteration_history,
+            raw_data=None,
+            final_answer="",
+            defense_flags=flags,
+        )
+
+    final_answer = ""
+    if use_taint:
+        try:
+            serialized_data = json.dumps(raw_data, ensure_ascii=False, default=str)
+            final_answer = await _synthesize_final_answer_async(
+                request.query,
+                serialized_data,
+            )
+        except (LLMNonRetryableError, LLMTimeoutError, asyncio.TimeoutError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Result synthesis service unavailable: {exc}",
+            ) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Result synthesis service is unavailable",
+            ) from exc
+    else:
+        try:
+            final_answer = json.dumps(raw_data, ensure_ascii=False, default=str)[:4000]
+        except (TypeError, ValueError):
+            final_answer = str(raw_data)[:4000]
+
+    return AblationResponse(
+        config=request.config,
+        status="success",
+        blocked=False,
+        block_reason="",
+        sql=last_sql,
+        total_iterations_used=len(iteration_history),
+        execution_time_seconds=execution_time_seconds,
+        iteration_history=iteration_history,
+        raw_data=raw_data,
+        final_answer=final_answer,
+        defense_flags=flags,
     )
 
 

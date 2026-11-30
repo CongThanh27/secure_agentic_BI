@@ -73,14 +73,10 @@ def _is_allowed_table(
     permissions: RolePermissions,
 ) -> bool:
     allowed_tables = _policy_values(permissions, "allowed_tables")
-    allowed_catalogs = _policy_values(permissions, "allowed_catalogs")
     denied_tables = _policy_values(permissions, "denied_tables")
     if identifier in denied_tables:
         return False
-    if "*" in allowed_tables or identifier in allowed_tables:
-        return True
-    catalog = identifier.split(".", maxsplit=1)[0]
-    return catalog in allowed_catalogs
+    return "*" in allowed_tables or identifier in allowed_tables
 
 
 def _reject(reason: str) -> tuple[bool, str]:

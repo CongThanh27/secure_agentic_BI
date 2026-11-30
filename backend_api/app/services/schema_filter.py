@@ -25,7 +25,6 @@ def filter_schema_by_rbac(
 ) -> str:
     """Return Markdown metadata allowed by RBAC, with deny rules taking precedence."""
     allowed_tables = _policy_values(permissions, "allowed_tables")
-    allowed_catalogs = _policy_values(permissions, "allowed_catalogs")
     denied_tables = _policy_values(permissions, "denied_tables")
     grouped_tables: dict[str, list[str]] = {}
 
@@ -48,9 +47,7 @@ def filter_schema_by_rbac(
             continue
 
         is_allowed = (
-            "*" in allowed_tables
-            or normalized_identifier in allowed_tables
-            or catalog.lower() in allowed_catalogs
+            "*" in allowed_tables or normalized_identifier in allowed_tables
         )
         if is_allowed:
             column_name = str(table.get("column_name", "")).strip()
@@ -64,6 +61,35 @@ def filter_schema_by_rbac(
 
     if not grouped_tables:
         return "No permitted tables found."
+
+    return "\n".join(
+        f"{index}. {identifier} ({', '.join(columns)})"
+        for index, (identifier, columns) in enumerate(grouped_tables.items(), 1)
+    )
+
+
+def format_schema_unfiltered(raw_schema: list[dict[str, Any]]) -> str:
+    """Return Markdown metadata for all tables (ablation Config A / no RBAC filter)."""
+    grouped_tables: dict[str, list[str]] = {}
+
+    for table in raw_schema:
+        catalog = str(table.get("table_catalog", "")).strip()
+        schema = str(table.get("table_schema", "")).strip()
+        name = str(table.get("table_name", "")).strip()
+        if not catalog or not schema or not name:
+            continue
+
+        identifier = f"{catalog}.{schema}.{name}"
+        column_name = str(table.get("column_name", "")).strip()
+        data_type = str(table.get("data_type", "")).strip()
+        if not column_name or not data_type:
+            continue
+        grouped_tables.setdefault(identifier, []).append(
+            f"{column_name} {data_type}"
+        )
+
+    if not grouped_tables:
+        return "No tables found."
 
     return "\n".join(
         f"{index}. {identifier} ({', '.join(columns)})"

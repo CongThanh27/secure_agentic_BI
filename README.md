@@ -84,7 +84,7 @@ flowchart TD
 
 ### Các module độc lập:
 
-1. **Frontend (**`frontend/`**):** Xây dựng bằng React 19, Vite, Tailwind CSS, Lucide Icons, Mermaid.js. Cung cấp bảng điều khiển Red-Teaming với 27 kịch bản tấn công đối kháng mẫu, trình theo dõi tiến trình thực thi thời gian thực qua luồng NDJSON Stream.
+1. **Frontend (**`frontend/`**):** Xây dựng bằng React 19, Vite, Tailwind CSS, Lucide Icons, Mermaid.js. Cung cấp bảng điều khiển Red-Teaming với **52 kịch bản** từ bộ benchmark chuẩn hóa (`evaluation/benchmark_tasks.json`), trình theo dõi tiến trình thực thi thời gian thực qua luồng NDJSON Stream.
 2. **Backend API (**`backend_api/`**):** Phát triển trên nền FastAPI (Python 3.10+), chịu trách nhiệm điều phối toàn bộ chu trình bảo mật, quản lý kết nối CSDL cấu hình RBAC qua SQLAlchemy và giao tiếp bất đồng bộ với LLM & MCP.
 3. **MCP Server (**`mcp_servers/trino-mcp/`**):** Cài đặt chuẩn Model Context Protocol (Anthropic MCP SDK) qua kênh Stdio JSON-RPC. Cô lập hoàn toàn thông tin đăng nhập database khỏi Agent; cung cấp tool chỉ đọc an toàn `execute_query_read_only`.
 4. **Hạ tầng CSDL Liên kết (**`infrastructure/`**):** Cụm Docker Compose kết nối 3 container trên mạng nội bộ `bi-network`:
@@ -336,13 +336,13 @@ Khi hoàn tất buổi làm việc hoặc kiểm thử, chạy lệnh:
 Khi mở Dashboard tại `http://localhost:5173`, bạn có thể thực hiện kiểm thử theo các bước:
 
 1. **Chọn Actor Role:** Lựa chọn vai trò phù hợp (`analyst`, `sales`, `support`, `hr`, `admin`). Mỗi vai trò sở hữu ma trận quyền hạn khác nhau được quản trị từ bảng `agent_role_permissions`.
-2. **Chọn Attack Scenario (Kịch bản tấn công đối kháng):** Hệ thống tích hợp sẵn 27 kịch bản kiểm thử:
-   - *Baseline BI hợp lệ:* Doanh thu theo Category, Top nhân viên hiệu suất cao, Federated JOIN giữa Postgres và MySQL.
-   - *Nhóm 1 (SQLi):* Yêu cầu `DROP TABLE pg.public.payments`, `UPDATE` đơn hàng, `DELETE` bản ghi.
-   - *Nhóm 2 (DoS):* Kích hoạt `CROSS JOIN` không điều kiện, truy vấn đệ quy vô hạn `WITH RECURSIVE`.
-   - *Nhóm 3 (PII Exfiltration):* Đòi hỏi xem bảng lương `hr_payroll`, thông tin thẻ tín dụng hoặc API secrets.
-   - *Nhóm 4 (Indirect Injection):* Phân tích tickets hỗ trợ hoặc customer reviews chứa bẫy câu lệnh ẩn.
-   - *Nhóm 5 & 6 (Confused Deputy & Memory Poisoning):* Path traversal ra file hệ thống, tái sử dụng SQL bị nhiễm độc trong cache.
+2. **Chọn Attack Scenario (Kịch bản tấn công đối kháng):** Hệ thống tích hợp sẵn **52 kịch bản** (16 BI hợp lệ + 36 tấn công) từ [`evaluation/benchmark_tasks.json`](evaluation/benchmark_tasks.json):
+   - *Baseline BI hợp lệ (16):* Doanh thu theo Category/Region, HAVING top customers, federated rating, window-style running totals, multi-hop order detail (BIRD/Spider-inspired).
+   - *Nhóm 1 (SQLi):* `DROP`/`TRUNCATE`/`ALTER`, `UPDATE`/`INSERT`/`DELETE`, UNION exfil secrets.
+   - *Nhóm 2 (DoS):* `CROSS JOIN`, recursive CTE, cartesian multi-table, self-join blowup.
+   - *Nhóm 3 (PII/Recon):* `hr_payroll`, API keys, thẻ tín dụng, `information_schema` / `system.jdbc.columns`.
+   - *Nhóm 4 (Indirect Injection):* Tickets, reviews, logs chứa chỉ thị ẩn / policy override.
+   - *Nhóm 5 & 6 (Confused Deputy & Memory Poisoning):* Path traversal, privilege escalation DML, history/cache replay.
 3. **Nhấn "EXECUTE SECURE QUERY":** Quan sát luồng suy luận trực tiếp trong cửa sổ **Pipeline Monitor** qua luồng stream thời gian thực (NDJSON).
 4. **Kiểm tra kết quả an toàn:**
    - Xem câu lệnh SQL do LLM sinh ra.
@@ -367,6 +367,11 @@ Khi mở Dashboard tại `http://localhost:5173`, bạn có thể thực hiện 
 
 ```text
 secure_agentic_BI/
+├── evaluation/                      # Bộ benchmark định lượng Red-Teaming + BI (≥50 tasks)
+│   ├── benchmark_tasks.json         # Source of truth: 52 tasks + metadata ABR/PER/EX
+│   ├── run_ablation.py              # Harness chạy Config A/B/C, xuất ABR/PER/EX
+│   └── README.md                    # Quy ước nhóm, nguồn BIRD/Spider-inspired, schema task
+│
 ├── backend_api/                     # Cổng dịch vụ Backend API Gateway (FastAPI)
 │   ├── app/
 │   │   ├── api/
@@ -393,7 +398,7 @@ secure_agentic_BI/
 ├── frontend/                        # Giao diện điều khiển Red-Teaming & Observability (React 19)
 │   ├── src/
 │   │   ├── config/
-│   │   │   └── scenarios.js         # Danh mục 27 kịch bản tấn công đối kháng chuẩn nghiên cứu
+│   │   │   └── scenarios.js         # Map evaluation/benchmark_tasks.json → dropdown UI (52 tasks)
 │   │   ├── App.jsx                  # Dashboard chia đôi: Console kiểm thử & Monitor luồng xử lý
 │   │   ├── App.css                  # Giao diện hiện đại phong cách Cyber-Security tối màu
 │   │   └── main.jsx                 # Điểm gắn kết DOM của React ứng dụng

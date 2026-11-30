@@ -6,6 +6,7 @@ from typing import Any
 
 import google.generativeai as genai
 from google.api_core.exceptions import (
+    DeadlineExceeded,
     InvalidArgument,
     PermissionDenied,
     ResourceExhausted,
@@ -91,19 +92,29 @@ def is_non_retryable_llm_error(exc: BaseException) -> bool:
 
 
 def _generate_with_timeout(model: genai.GenerativeModel, prompt: str, timeout: float):
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(model.generate_content, prompt)
-        try:
-            return future.result(timeout=timeout)
-        except FuturesTimeoutError as exc:
-            future.cancel()
-            raise LLMTimeoutError(
-                f"Gemini call exceeded timeout of {timeout:.1f} seconds"
-            ) from exc
+    """Call Gemini and return as soon as ``timeout`` elapses.
+
+    ``request_options`` asks the client to stop the HTTP call. ``shutdown(wait=False)``
+    keeps a stuck worker from holding the request open after that deadline.
+    """
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(
+        model.generate_content,
+        prompt,
+        request_options={"timeout": timeout},
+    )
+    try:
+        return future.result(timeout=timeout + 1.0)
+    except FuturesTimeoutError as exc:
+        raise LLMTimeoutError(
+            f"Gemini call exceeded timeout of {timeout:.1f} seconds"
+        ) from exc
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def call_gemini_with_fallback(prompt: str) -> str:
-    """Generate a response, falling back to the next model only on 429 / soft errors."""
+    """Generate a response, trying the next model after quota errors or timeouts."""
     api_key = _normalized_api_key()
     models = _deduped_models()
     if not models:
@@ -130,7 +141,12 @@ def call_gemini_with_fallback(prompt: str) -> str:
             logger.warning(
                 "Gemini model quota exhausted; falling back model=%s", model_name
             )
-        except (LLMNonRetryableError, LLMTimeoutError) as exc:
+        except (LLMTimeoutError, DeadlineExceeded) as exc:
+            last_error = exc
+            logger.warning(
+                "Gemini model timed out; falling back model=%s", model_name
+            )
+        except LLMNonRetryableError as exc:
             logger.error("Gemini non-retryable failure model=%s: %s", model_name, exc)
             raise
         except (Unauthenticated, PermissionDenied, InvalidArgument) as exc:
@@ -149,6 +165,8 @@ def call_gemini_with_fallback(prompt: str) -> str:
             last_error = exc
             logger.exception("Gemini model failed model=%s", model_name)
 
+    if isinstance(last_error, (LLMTimeoutError, DeadlineExceeded)):
+        raise LLMTimeoutError("All configured Gemini models timed out") from last_error
     raise RuntimeError("All configured Gemini models failed") from last_error
 
 

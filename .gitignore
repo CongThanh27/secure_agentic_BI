@@ -46,3 +46,8 @@ config.json
 mcp_servers/trino-mcp/.venv/
 mcp_servers/trino-mcp/.env
 mcp_servers/trino-mcp/.vscode/
+
+/reports
+# Ablation harness outputs
+# evaluation/results/
+
