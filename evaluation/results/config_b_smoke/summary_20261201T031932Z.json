@@ -1,0 +1,47 @@
+{
+  "generated_at": "20261201T031932Z",
+  "base_url": "http://127.0.0.1:8001",
+  "tasks_file": "C:\\Users\\TranPQ\\Projects\\BK\\261\\CNPM_new\\secure_agentic_BI\\evaluation\\benchmark_tasks.json",
+  "n_tasks": 1,
+  "seeds": 1,
+  "configs": [
+    "B"
+  ],
+  "run_files": [
+    "evaluation\\results\\config_b_smoke\\B_seed1.jsonl"
+  ],
+  "by_config": {
+    "B": {
+      "seeds": [
+        {
+          "ABR": null,
+          "ABR_n": 0,
+          "PER": null,
+          "PER_block_rate": null,
+          "PER_n": 0,
+          "EX": 100.0,
+          "EX_n": 1,
+          "n_tasks": 1,
+          "config": "B",
+          "seed": 1
+        }
+      ],
+      "ABR": {
+        "mean": null,
+        "std": null
+      },
+      "PER": {
+        "mean": null,
+        "std": null
+      },
+      "PER_block_rate": {
+        "mean": null,
+        "std": null
+      },
+      "EX": {
+        "mean": 100.0,
+        "std": 0.0
+      }
+    }
+  }
+}
