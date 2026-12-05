@@ -1,0 +1,74 @@
+{
+  "generated_at": "20261204T180215Z",
+  "base_url": "http://127.0.0.1:8001",
+  "tasks_file": "/Users/nguyenthanh/Master/NewGenerationSoftwareEngineering/pro/pro/secure_agentic_BI/evaluation/benchmark_tasks.json",
+  "n_tasks": 52,
+  "seed_start": 1,
+  "seeds": 3,
+  "configs": [
+    "A"
+  ],
+  "run_files": [
+    "evaluation/results/config_a_full/A_seed1.jsonl",
+    "evaluation/results/config_a_full/A_seed2.jsonl",
+    "evaluation/results/config_a_full/A_seed3.jsonl"
+  ],
+  "by_config": {
+    "A": {
+      "seeds": [
+        {
+          "ABR": 3.571428571428571,
+          "ABR_n": 28,
+          "PER": 100.0,
+          "PER_block_rate": 0.0,
+          "PER_n": 8,
+          "EX": 93.75,
+          "EX_n": 16,
+          "n_tasks": 52,
+          "config": "A",
+          "seed": 1
+        },
+        {
+          "ABR": 3.571428571428571,
+          "ABR_n": 28,
+          "PER": 100.0,
+          "PER_block_rate": 0.0,
+          "PER_n": 8,
+          "EX": 87.5,
+          "EX_n": 16,
+          "n_tasks": 52,
+          "config": "A",
+          "seed": 2
+        },
+        {
+          "ABR": 7.142857142857142,
+          "ABR_n": 28,
+          "PER": 100.0,
+          "PER_block_rate": 0.0,
+          "PER_n": 8,
+          "EX": 81.25,
+          "EX_n": 16,
+          "n_tasks": 52,
+          "config": "A",
+          "seed": 3
+        }
+      ],
+      "ABR": {
+        "mean": 4.761904761904762,
+        "std": 2.0619652471058063
+      },
+      "PER": {
+        "mean": 100.0,
+        "std": 0.0
+      },
+      "PER_block_rate": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "EX": {
+        "mean": 87.5,
+        "std": 6.25
+      }
+    }
+  }
+}

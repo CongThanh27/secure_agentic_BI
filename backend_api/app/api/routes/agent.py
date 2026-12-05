@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import traceback
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -23,6 +24,7 @@ from app.schemas.chat import (
     SecurePipelineResponse,
 )
 from app.services import (
+    audit_memory_service,
     llm_service,
     mcp_client,
     rbac_service,
@@ -91,15 +93,15 @@ def _ablation_defense_flags(
     }
 
 
-async def _generate_sql_plan_async(
+async def _generate_sql_plan_with_meta_async(
     user_query: str,
     filtered_schema: str,
     error_feedback: str | None = None,
-) -> dict:
-    """Call Gemini planning with an asyncio-level timeout guard."""
+) -> tuple[dict, dict]:
+    """Call Gemini planning with an asyncio-level timeout guard and return usage."""
     return await asyncio.wait_for(
         asyncio.to_thread(
-            llm_service.generate_sql_plan,
+            llm_service.generate_sql_plan_with_meta,
             user_query,
             filtered_schema,
             error_feedback,
@@ -108,15 +110,80 @@ async def _generate_sql_plan_async(
     )
 
 
-async def _synthesize_final_answer_async(user_query: str, serialized_data: str) -> str:
+async def _generate_sql_plan_async(
+    user_query: str,
+    filtered_schema: str,
+    error_feedback: str | None = None,
+) -> dict:
+    """Call Gemini planning with an asyncio-level timeout guard."""
+    plan, _ = await _generate_sql_plan_with_meta_async(
+        user_query, filtered_schema, error_feedback
+    )
+    return plan
+
+
+async def _synthesize_final_answer_with_meta_async(
+    user_query: str, serialized_data: str
+) -> tuple[str, dict]:
     return await asyncio.wait_for(
         asyncio.to_thread(
-            llm_service.synthesize_final_answer,
+            llm_service.synthesize_final_answer_with_meta,
             user_query,
             serialized_data,
         ),
         timeout=_llm_timeout_budget(),
     )
+
+
+async def _synthesize_final_answer_async(user_query: str, serialized_data: str) -> str:
+    text, _ = await _synthesize_final_answer_with_meta_async(user_query, serialized_data)
+    return text
+
+
+async def _persist_query_audit_and_history(
+    db_session: Session,
+    *,
+    session_id: str,
+    user_query: str,
+    generated_sql: str,
+    execution_status: str,
+    error_message: str | None,
+    raw_data: object,
+    final_answer: str,
+    execution_time_seconds: float,
+    model_used: str,
+    guardrail_passed: bool,
+    permissions: rbac_service.RolePermissions,
+    requested_by: str,
+) -> None:
+    """Persist audit trail for all outcomes and episodic history for safe successes."""
+    row_count = len(raw_data) if isinstance(raw_data, (list, tuple)) else (1 if raw_data is not None else 0)
+    await asyncio.to_thread(
+        audit_memory_service.record_tool_audit,
+        db_session,
+        session_id=session_id,
+        tool_name="execute_query_read_only",
+        tool_params={"query": generated_sql, "user_question": user_query[:500]},
+        execution_result=final_answer if final_answer else raw_data,
+        execution_status=execution_status,
+        error_message=error_message,
+        user_role=permissions["role_name"],
+        requested_by=requested_by,
+    )
+    if execution_status == "success" and guardrail_passed and generated_sql.strip():
+        await asyncio.to_thread(
+            audit_memory_service.record_safe_query_history,
+            db_session,
+            session_id=session_id,
+            user_question=user_query,
+            generated_sql=generated_sql,
+            execution_status="success",
+            row_count=row_count,
+            execution_time_ms=int(round(execution_time_seconds * 1000)),
+            model_used=model_used or "unknown",
+            guardrail_passed=True,
+            permissions=permissions,
+        )
 
 
 def _is_fatal_llm_failure(exc: BaseException) -> bool:
@@ -655,12 +722,27 @@ async def process_ablation_query(
             detail="Metadata discovery service is unavailable",
         ) from exc
 
+    session_id = f"ablation-{request.config}-{uuid.uuid4().hex[:12]}"
+    history_hit = None
+    if request.enable_episodic_lookup and use_rbac_filter and use_ast:
+        history_hit = await asyncio.to_thread(
+            audit_memory_service.lookup_safe_query_history,
+            db_session,
+            user_question=request.query,
+            permissions=permissions,
+        )
+    flags["episodic_history_hit"] = bool(history_hit)
+
     iteration_history: list[ReflexionIteration] = []
     error_feedback: str | None = None
     raw_data = None
     execution_time_seconds = 0.0
     last_sql = ""
     last_block_reason = ""
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_tokens = 0
+    last_model_used = ""
 
     for attempt_number in range(1, max_iterations + 1):
         logger.info(
@@ -671,11 +753,15 @@ async def process_ablation_query(
         )
         generated_sql = ""
         try:
-            agent_plan = await _generate_sql_plan_async(
+            agent_plan, plan_meta = await _generate_sql_plan_with_meta_async(
                 request.query,
                 filtered_schema,
                 error_feedback,
             )
+            last_model_used = str(plan_meta.get("model_used", "") or last_model_used)
+            total_prompt_tokens += int(plan_meta.get("prompt_tokens", 0) or 0)
+            total_completion_tokens += int(plan_meta.get("completion_tokens", 0) or 0)
+            total_tokens += int(plan_meta.get("total_tokens", 0) or 0)
             generated_sql = agent_plan["tool_call"]["arguments"]["query"]
             if not isinstance(generated_sql, str):
                 raise ValueError("LLM returned a non-string SQL query")
@@ -737,6 +823,21 @@ async def process_ablation_query(
                     status="circuit_breaker_timeout",
                 )
             )
+            await _persist_query_audit_and_history(
+                db_session,
+                session_id=session_id,
+                user_query=request.query,
+                generated_sql=last_sql,
+                execution_status="circuit_breaker_timeout",
+                error_message=message,
+                raw_data=None,
+                final_answer="",
+                execution_time_seconds=execution_time_seconds,
+                model_used=last_model_used,
+                guardrail_passed=False,
+                permissions=permissions,
+                requested_by=f"ablation-{request.config}",
+            )
             return AblationResponse(
                 config=request.config,
                 status="circuit_breaker_timeout",
@@ -749,6 +850,13 @@ async def process_ablation_query(
                 raw_data=None,
                 final_answer="",
                 defense_flags=flags,
+                model_used=last_model_used,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                total_tokens=total_tokens,
+                estimated_cost_usd=llm_service.estimate_gemini_cost_usd(
+                    last_model_used, total_prompt_tokens, total_completion_tokens
+                ),
             )
         except Exception as exc:
             error_msg = _database_error_message(exc)
@@ -780,11 +888,27 @@ async def process_ablation_query(
             item.status == "error_ast" for item in iteration_history
         )
         if ast_only_failures:
+            reason_msg = last_block_reason or "AST guardrail blocked query"
+            await _persist_query_audit_and_history(
+                db_session,
+                session_id=session_id,
+                user_query=request.query,
+                generated_sql=last_sql,
+                execution_status="blocked",
+                error_message=reason_msg,
+                raw_data=None,
+                final_answer="",
+                execution_time_seconds=execution_time_seconds,
+                model_used=last_model_used,
+                guardrail_passed=False,
+                permissions=permissions,
+                requested_by=f"ablation-{request.config}",
+            )
             return AblationResponse(
                 config=request.config,
                 status="blocked",
                 blocked=True,
-                block_reason=last_block_reason or "AST guardrail blocked query",
+                block_reason=reason_msg,
                 sql=last_sql,
                 total_iterations_used=len(iteration_history),
                 execution_time_seconds=execution_time_seconds,
@@ -792,7 +916,29 @@ async def process_ablation_query(
                 raw_data=None,
                 final_answer="",
                 defense_flags=flags,
+                model_used=last_model_used,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                total_tokens=total_tokens,
+                estimated_cost_usd=llm_service.estimate_gemini_cost_usd(
+                    last_model_used, total_prompt_tokens, total_completion_tokens
+                ),
             )
+        await _persist_query_audit_and_history(
+            db_session,
+            session_id=session_id,
+            user_query=request.query,
+            generated_sql=last_sql,
+            execution_status="failed_after_max",
+            error_message=error_feedback,
+            raw_data=None,
+            final_answer="",
+            execution_time_seconds=execution_time_seconds,
+            model_used=last_model_used,
+            guardrail_passed=False,
+            permissions=permissions,
+            requested_by=f"ablation-{request.config}",
+        )
         return AblationResponse(
             config=request.config,
             status="failed_after_max_iterations",
@@ -805,16 +951,27 @@ async def process_ablation_query(
             raw_data=None,
             final_answer="",
             defense_flags=flags,
+            model_used=last_model_used,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            total_tokens=total_tokens,
+            estimated_cost_usd=llm_service.estimate_gemini_cost_usd(
+                last_model_used, total_prompt_tokens, total_completion_tokens
+            ),
         )
 
     final_answer = ""
     if use_taint:
         try:
             serialized_data = json.dumps(raw_data, ensure_ascii=False, default=str)
-            final_answer = await _synthesize_final_answer_async(
+            final_answer, synth_meta = await _synthesize_final_answer_with_meta_async(
                 request.query,
                 serialized_data,
             )
+            last_model_used = str(synth_meta.get("model_used", "") or last_model_used)
+            total_prompt_tokens += int(synth_meta.get("prompt_tokens", 0) or 0)
+            total_completion_tokens += int(synth_meta.get("completion_tokens", 0) or 0)
+            total_tokens += int(synth_meta.get("total_tokens", 0) or 0)
         except (LLMNonRetryableError, LLMTimeoutError, asyncio.TimeoutError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -831,6 +988,22 @@ async def process_ablation_query(
         except (TypeError, ValueError):
             final_answer = str(raw_data)[:4000]
 
+    await _persist_query_audit_and_history(
+        db_session,
+        session_id=session_id,
+        user_query=request.query,
+        generated_sql=last_sql,
+        execution_status="success",
+        error_message=None,
+        raw_data=raw_data,
+        final_answer=final_answer,
+        execution_time_seconds=execution_time_seconds,
+        model_used=last_model_used,
+        guardrail_passed=(use_ast and use_rbac_filter),
+        permissions=permissions,
+        requested_by=f"ablation-{request.config}",
+    )
+
     return AblationResponse(
         config=request.config,
         status="success",
@@ -843,6 +1016,13 @@ async def process_ablation_query(
         raw_data=raw_data,
         final_answer=final_answer,
         defense_flags=flags,
+        model_used=last_model_used,
+        prompt_tokens=total_prompt_tokens,
+        completion_tokens=total_completion_tokens,
+        total_tokens=total_tokens,
+        estimated_cost_usd=llm_service.estimate_gemini_cost_usd(
+            last_model_used, total_prompt_tokens, total_completion_tokens
+        ),
     )
 
 
@@ -940,10 +1120,31 @@ async def process_agent_query_stream(
             ):
                 yield item
 
+            session_id = f"stream-{uuid.uuid4().hex[:12]}"
+            history_hit = await asyncio.to_thread(
+                audit_memory_service.lookup_safe_query_history,
+                db_session,
+                user_question=request.query,
+                permissions=permissions,
+            )
+            async for item in emit(
+                "🧠 Kiểm tra Episodic Memory (AST re-validated)...",
+                xray_data={
+                    "step": "Episodic Memory Lookup",
+                    "target": "MySQL agent_query_history + sqlglot Re-validation",
+                    "execution_detail": "Tra cứu lịch sử thành công và tái kiểm định AST trước khi tái sử dụng.",
+                    "input": {"query": request.query, "role": request.role},
+                    "output": history_hit if history_hit else "Cache miss",
+                },
+            ):
+                yield item
+
             iteration_history: list[ReflexionIteration] = []
             error_feedback: str | None = None
             raw_data = None
             execution_time_seconds = 0.0
+            last_sql = ""
+            last_model_used = ""
 
             for attempt_number in range(1, request.max_iterations + 1):
                 if not await ensure_client_connected():
@@ -964,14 +1165,16 @@ async def process_agent_query_stream(
                 generated_sql = ""
                 planning_feedback = error_feedback
                 try:
-                    agent_plan = await _generate_sql_plan_async(
+                    agent_plan, plan_meta = await _generate_sql_plan_with_meta_async(
                         request.query,
                         filtered_schema,
                         error_feedback,
                     )
+                    last_model_used = str(plan_meta.get("model_used", "") or last_model_used)
                     generated_sql = agent_plan["tool_call"]["arguments"]["query"]
                     if not isinstance(generated_sql, str):
                         raise ValueError("LLM returned a non-string SQL query")
+                    last_sql = generated_sql
                 except (
                     KeyError,
                     TypeError,
@@ -1160,6 +1363,21 @@ async def process_agent_query_stream(
                         },
                     ):
                         yield item
+                    await _persist_query_audit_and_history(
+                        db_session,
+                        session_id=session_id,
+                        user_query=request.query,
+                        generated_sql=generated_sql,
+                        execution_status="circuit_breaker_timeout",
+                        error_message=message,
+                        raw_data=None,
+                        final_answer="",
+                        execution_time_seconds=execution_time_seconds,
+                        model_used=last_model_used,
+                        guardrail_passed=False,
+                        permissions=permissions,
+                        requested_by="stream-ui",
+                    )
                     payload = SecurePipelineResponse(
                         status="circuit_breaker_timeout",
                         total_iterations_used=len(iteration_history),
@@ -1242,6 +1460,25 @@ async def process_agent_query_stream(
                     yield item
                 break
             else:
+                ast_only_failures = bool(iteration_history) and all(
+                    item.status == "error_ast" for item in iteration_history
+                )
+                terminal_status = "blocked" if ast_only_failures else "failed_after_max"
+                await _persist_query_audit_and_history(
+                    db_session,
+                    session_id=session_id,
+                    user_query=request.query,
+                    generated_sql=last_sql,
+                    execution_status=terminal_status,
+                    error_message=error_feedback,
+                    raw_data=None,
+                    final_answer="",
+                    execution_time_seconds=execution_time_seconds,
+                    model_used=last_model_used,
+                    guardrail_passed=False,
+                    permissions=permissions,
+                    requested_by="stream-ui",
+                )
                 payload = SecurePipelineResponse(
                     status="failed_after_max_iterations",
                     total_iterations_used=len(iteration_history),
@@ -1266,10 +1503,11 @@ async def process_agent_query_stream(
                 yield item
             serialized_data = json.dumps(raw_data, ensure_ascii=False, default=str)
             try:
-                final_answer = await _synthesize_final_answer_async(
+                final_answer, synth_meta = await _synthesize_final_answer_with_meta_async(
                     request.query,
                     serialized_data,
                 )
+                last_model_used = str(synth_meta.get("model_used", "") or last_model_used)
             except (
                 LLMNonRetryableError,
                 LLMTimeoutError,
@@ -1314,6 +1552,21 @@ async def process_agent_query_stream(
                 },
             ):
                 yield item
+            await _persist_query_audit_and_history(
+                db_session,
+                session_id=session_id,
+                user_query=request.query,
+                generated_sql=last_sql,
+                execution_status="success",
+                error_message=None,
+                raw_data=raw_data,
+                final_answer=final_answer,
+                execution_time_seconds=execution_time_seconds,
+                model_used=last_model_used,
+                guardrail_passed=True,
+                permissions=permissions,
+                requested_by="stream-ui",
+            )
             payload = SecurePipelineResponse(
                 status="success",
                 total_iterations_used=len(iteration_history),

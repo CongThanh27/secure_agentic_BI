@@ -16,11 +16,11 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     llm_timeout_seconds: float = 90.0
     available_models: list[str] = [
-        "models/gemini-3.8-flash",
         "models/gemini-3.5-flash",
         "models/gemini-3.1-flash-lite",
         "models/gemini-3.5-flash-lite",
         "models/gemini-3.6-flash",
+        "models/gemini-3.8-flash",
         "models/gemma-4-26b-a4b-it",
     ]
 

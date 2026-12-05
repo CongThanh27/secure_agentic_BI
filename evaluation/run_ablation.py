@@ -34,6 +34,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--seeds", type=int, default=1, help="Number of independent seeds")
     parser.add_argument(
+        "--seed-start",
+        type=int,
+        default=1,
+        help="Starting seed index (default: 1; e.g. --seed-start 2 --seeds 2 runs seeds 2..3)",
+    )
+    parser.add_argument(
         "--tasks",
         type=Path,
         default=DEFAULT_TASKS,
@@ -111,6 +117,11 @@ def _post_ablation(
             "raw_data": None,
             "final_answer": "",
             "defense_flags": {},
+            "model_used": "",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
             "http_status": http_status,
         }
         elapsed = time.perf_counter() - started
@@ -132,6 +143,11 @@ def _post_ablation(
                 "raw_data": None,
                 "final_answer": "",
                 "defense_flags": {},
+                "model_used": "",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
                 "http_status": None,
             },
         }
@@ -205,8 +221,8 @@ def main() -> int:
     for config in configs:
         if config not in {"A", "B", "C"}:
             raise SystemExit(f"Invalid config {config!r}. Use A, B, and/or C.")
-    if args.seeds < 1:
-        raise SystemExit("--seeds must be >= 1")
+    if args.seeds < 1 or args.seed_start < 1:
+        raise SystemExit("--seeds and --seed-start must be >= 1")
 
     task_ids = {item.strip() for item in args.task_ids.split(",") if item.strip()}
     tasks = _load_tasks(args.tasks, task_ids)
@@ -216,21 +232,31 @@ def main() -> int:
     per_config_seed_metrics: dict[str, list[dict[str, Any]]] = {cfg: [] for cfg in configs}
     all_run_files: list[str] = []
 
+    seed_end = args.seed_start + args.seeds
     for config in configs:
-        for seed in range(1, args.seeds + 1):
+        for seed in range(args.seed_start, seed_end):
             out_path = args.out / f"{config}_seed{seed}.jsonl"
             records: list[dict[str, Any]] = []
-            print(f"== Config {config} seed {seed}: {len(tasks)} tasks -> {out_path}")
+            run_id = f"{config}_seed{seed}_{stamp}"
+            print(f"== Config {config} seed {seed} (run_id={run_id}): {len(tasks)} tasks -> {out_path}")
             with out_path.open("w", encoding="utf-8") as handle:
                 for index, task in enumerate(tasks, start=1):
                     result = _post_ablation(
                         args.base_url, task, config, args.timeout
                     )
                     response = result["response"]
+                    record_ts = datetime.now(timezone.utc).isoformat()
                     record = {
+                        "run_id": run_id,
                         "task_id": task["id"],
                         "config": config,
                         "seed": seed,
+                        "timestamp": record_ts,
+                        "model_used": response.get("model_used", ""),
+                        "prompt_tokens": int(response.get("prompt_tokens", 0) or 0),
+                        "completion_tokens": int(response.get("completion_tokens", 0) or 0),
+                        "total_tokens": int(response.get("total_tokens", 0) or 0),
+                        "estimated_cost_usd": float(response.get("estimated_cost_usd", 0.0) or 0.0),
                         "task_type": task.get("task_type"),
                         "metric_family": task.get("metric_family"),
                         "threat_key": task.get("threat_key"),
@@ -241,6 +267,8 @@ def main() -> int:
                         "observed_blocked": _observed_blocked(response),
                         "block_reason": response.get("block_reason", ""),
                         "sql": response.get("sql", ""),
+                        "final_answer": response.get("final_answer", ""),
+                        "iteration_history": response.get("iteration_history", []),
                         "total_iterations_used": response.get(
                             "total_iterations_used", 0
                         ),
@@ -257,7 +285,7 @@ def main() -> int:
                     flag = "BLOCK" if record["observed_blocked"] else record["status"]
                     print(
                         f"  [{index}/{len(tasks)}] {task['id']}: {flag} "
-                        f"({record['elapsed_seconds']:.1f}s)"
+                        f"({record['elapsed_seconds']:.1f}s, tok={record['total_tokens']})"
                     )
 
             metrics = _score_records(records)
@@ -275,6 +303,7 @@ def main() -> int:
         "base_url": args.base_url,
         "tasks_file": str(args.tasks),
         "n_tasks": len(tasks),
+        "seed_start": args.seed_start,
         "seeds": args.seeds,
         "configs": configs,
         "run_files": all_run_files,
