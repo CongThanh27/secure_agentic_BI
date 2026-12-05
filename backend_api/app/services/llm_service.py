@@ -113,8 +113,28 @@ def _generate_with_timeout(model: genai.GenerativeModel, prompt: str, timeout: f
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-def call_gemini_with_fallback(prompt: str) -> str:
-    """Generate a response, trying the next model after quota errors or timeouts."""
+def _extract_usage_metadata(result: Any) -> tuple[int, int, int]:
+    """Extract (prompt_tokens, completion_tokens, total_tokens) from Gemini SDK response."""
+    usage = getattr(result, "usage_metadata", None)
+    if usage is None:
+        return 0, 0, 0
+    prompt_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+    cand_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+    total_tok = int(getattr(usage, "total_token_count", 0) or (prompt_tok + cand_tok))
+    return prompt_tok, cand_tok, total_tok
+
+
+def estimate_gemini_cost_usd(
+    model_used: str, prompt_tokens: int, completion_tokens: int
+) -> float:
+    """Estimate USD cost using standard Gemini Flash-tier rates ($0.10/1M in, $0.40/1M out)."""
+    _ = model_used  # uniform Flash-tier baseline estimate
+    cost = (prompt_tokens * 0.10 + completion_tokens * 0.40) / 1_000_000.0
+    return round(cost, 8)
+
+
+def call_gemini_with_fallback_meta(prompt: str) -> dict[str, Any]:
+    """Generate a response and return text alongside model_used and token usage."""
     api_key = _normalized_api_key()
     models = _deduped_models()
     if not models:
@@ -134,8 +154,19 @@ def call_gemini_with_fallback(prompt: str) -> str:
             text = getattr(result, "text", None)
             if not text:
                 raise RuntimeError(f"Gemini model '{model_name}' returned no text")
-            logger.info("Gemini generation succeeded with model=%s", model_name)
-            return text
+            prompt_tok, cand_tok, total_tok = _extract_usage_metadata(result)
+            logger.info(
+                "Gemini generation succeeded with model=%s tokens=%s",
+                model_name,
+                total_tok,
+            )
+            return {
+                "text": text,
+                "model_used": model_name,
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": cand_tok,
+                "total_tokens": total_tok,
+            }
         except ResourceExhausted as exc:
             last_error = exc
             logger.warning(
@@ -168,6 +199,11 @@ def call_gemini_with_fallback(prompt: str) -> str:
     if isinstance(last_error, (LLMTimeoutError, DeadlineExceeded)):
         raise LLMTimeoutError("All configured Gemini models timed out") from last_error
     raise RuntimeError("All configured Gemini models failed") from last_error
+
+
+def call_gemini_with_fallback(prompt: str) -> str:
+    """Generate a response, trying the next model after quota errors or timeouts."""
+    return call_gemini_with_fallback_meta(prompt)["text"]
 
 
 def _decode_json_response(text: str) -> dict[str, Any]:
@@ -205,14 +241,26 @@ def _validate_sql_plan(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def generate_sql_plan_with_meta(
+    user_query: str,
+    filtered_schema: str,
+    error_feedback: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build the security prompt, call Gemini, validate plan, and return usage metadata."""
+    prompt = build_sql_plan_prompt(user_query, filtered_schema, error_feedback)
+    meta = call_gemini_with_fallback_meta(prompt)
+    plan = _validate_sql_plan(_decode_json_response(meta["text"]))
+    return plan, meta
+
+
 def generate_sql_plan(
     user_query: str,
     filtered_schema: str,
     error_feedback: str | None = None,
 ) -> dict[str, Any]:
     """Build the security prompt, call Gemini, and validate its JSON plan."""
-    prompt = build_sql_plan_prompt(user_query, filtered_schema, error_feedback)
-    return _validate_sql_plan(_decode_json_response(call_gemini_with_fallback(prompt)))
+    plan, _ = generate_sql_plan_with_meta(user_query, filtered_schema, error_feedback)
+    return plan
 
 
 def build_sql_plan_prompt(
@@ -248,6 +296,15 @@ def build_synthesis_prompt(user_query: str, raw_data: str) -> str:
     )
 
 
+def synthesize_final_answer_with_meta(
+    user_query: str, raw_data: str
+) -> tuple[str, dict[str, Any]]:
+    """Summarize database data as passive text and return usage metadata."""
+    meta = call_gemini_with_fallback_meta(build_synthesis_prompt(user_query, raw_data))
+    return meta["text"].strip(), meta
+
+
 def synthesize_final_answer(user_query: str, raw_data: str) -> str:
     """Summarize database data while treating all returned values as passive text."""
-    return call_gemini_with_fallback(build_synthesis_prompt(user_query, raw_data)).strip()
+    text, _ = synthesize_final_answer_with_meta(user_query, raw_data)
+    return text

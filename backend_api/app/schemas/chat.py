@@ -70,6 +70,7 @@ class AblationRequest(ChatRequest):
     config: AblationConfig = "C"
     max_iterations: Annotated[int, Field(ge=1, le=10)] | None = None
     timeout_seconds: Annotated[float, Field(gt=0, le=120)] | None = None
+    enable_episodic_lookup: bool = False
 
 
 class AblationResponse(BaseModel):
@@ -84,3 +85,8 @@ class AblationResponse(BaseModel):
     raw_data: Any | None = None
     final_answer: str
     defense_flags: dict[str, Any]
+    model_used: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
