@@ -360,6 +360,17 @@ Khi mở Dashboard tại `http://localhost:5173`, bạn có thể thực hiện 
 | `POST` | `/api/v1/agent/query_reflexion` | **Reflexion API:** Tích hợp vòng lặp tự động sửa lỗi SQL qua phản hồi AST và Trino. |
 | `POST` | `/api/v1/agent/query_secure_pipeline` | **Full Pipeline API:** Tích hợp đầy đủ RBAC + AST + Reflexion + Circuit Breaker + Taint Filter. |
 | `POST` | `/api/v1/agent/query_stream` | **Streaming API:** Trả về luồng sự kiện NDJSON thời gian thực phục vụ hiển thị trực quan trên Web UI. |
+| `POST` | `/api/v1/agent/query_ablation` | **Ablation API:** Bật/tắt các lớp phòng vệ theo Config A/B/C và trả kèm thống kê token/chi phí. |
+
+### Lệnh tái lập đánh giá & tổng hợp bảng kết quả
+
+```bash
+# 1. Chạy lại thực nghiệm ablation (3 cấu hình x 3 seeds, cần backend API đang chạy)
+backend_api/.venv/bin/python evaluation/run_ablation.py --configs A,B,C --seeds 3 --timeout 600
+
+# 2. Một lệnh tái tạo bảng tổng hợp kết quả & audit indirect injection từ raw JSONL
+backend_api/.venv/bin/python evaluation/summarize_results.py
+```
 
 ---
 
