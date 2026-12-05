@@ -127,7 +127,7 @@ async def fetch_trino_schema(
                 result = await session.call_tool(
                     "execute_query_read_only",
                     {"query": METADATA_QUERY_TEMPLATE},
-                    read_timeout_seconds=timedelta(seconds=timeout_seconds),
+                    read_timeout_seconds=float(timeout_seconds),
                 )
                 schema = _parse_schema_result(result)
                 allowed_catalogs = {catalog.lower() for catalog in normalized_catalogs}
@@ -164,7 +164,7 @@ async def execute_trino_query(
                 result = await session.call_tool(
                     "execute_query_read_only",
                     {"query": query},
-                    read_timeout_seconds=timedelta(seconds=timeout_seconds),
+                    read_timeout_seconds=float(timeout_seconds),
                 )
                 return _parse_tool_result(result, "query")
 
